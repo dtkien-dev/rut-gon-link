@@ -3,7 +3,7 @@ use std::path::Path as FilePath;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{Html, Redirect};
-use axum::routing::{get, post};
+use axum::routing::get;
 use axum::{Json, Router};
 use rand::distr::{Alphanumeric, SampleString};
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,13 @@ struct Created {
     code: String,
 }
 
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct Link {
+    code: String,
+    url: String,
+    clicks: i64,
+}
+
 pub async fn open(path: impl AsRef<FilePath>) -> Result<SqlitePool, sqlx::Error> {
     let options = SqliteConnectOptions::new()
         .filename(path)
@@ -34,18 +41,30 @@ pub async fn open(path: impl AsRef<FilePath>) -> Result<SqlitePool, sqlx::Error>
         "CREATE TABLE IF NOT EXISTS links (
             code TEXT PRIMARY KEY,
             url TEXT NOT NULL,
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            clicks INTEGER NOT NULL DEFAULT 0
         )",
     )
     .execute(&db)
     .await?;
+    // File tạo từ bản cũ chưa có cột đếm lượt bấm.
+    let has_clicks: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('links') WHERE name = 'clicks')",
+    )
+    .fetch_one(&db)
+    .await?;
+    if !has_clicks {
+        sqlx::query("ALTER TABLE links ADD COLUMN clicks INTEGER NOT NULL DEFAULT 0")
+            .execute(&db)
+            .await?;
+    }
     Ok(db)
 }
 
 pub fn router(db: SqlitePool) -> Router {
     Router::new()
         .route("/", get(Html(include_str!("index.html"))))
-        .route("/links", post(create))
+        .route("/links", get(list).post(create))
         .route("/{code}", get(follow))
         .with_state(db)
 }
@@ -62,15 +81,31 @@ async fn create(
     Ok((StatusCode::CREATED, Json(Created { code })))
 }
 
+/// Mọi link đã tạo, mới nhất lên đầu.
+// shortcut: trả về tất cả một lần, thêm phân trang khi có hàng nghìn link.
+async fn list(State(db): State<SqlitePool>) -> Result<Json<Vec<Link>>, Failure> {
+    let rows: Vec<(String, String, i64)> =
+        sqlx::query_as("SELECT code, url, clicks FROM links ORDER BY rowid DESC")
+            .fetch_all(&db)
+            .await
+            .map_err(database_error)?;
+    let links = rows
+        .into_iter()
+        .map(|(code, url, clicks)| Link { code, url, clicks })
+        .collect();
+    Ok(Json(links))
+}
+
 async fn follow(
     State(db): State<SqlitePool>,
     Path(code): Path<String>,
 ) -> Result<Redirect, Failure> {
-    let url: Option<String> = sqlx::query_scalar("SELECT url FROM links WHERE code = ?")
-        .bind(code)
-        .fetch_optional(&db)
-        .await
-        .map_err(database_error)?;
+    let url: Option<String> =
+        sqlx::query_scalar("UPDATE links SET clicks = clicks + 1 WHERE code = ? RETURNING url")
+            .bind(code)
+            .fetch_optional(&db)
+            .await
+            .map_err(database_error)?;
     let url = url.ok_or((StatusCode::NOT_FOUND, "Không có link này"))?;
     Ok(Redirect::temporary(&url))
 }
@@ -154,6 +189,70 @@ mod tests {
     async fn visit(db: &SqlitePool, path: &str) -> Response<Body> {
         let request = Request::get(path).body(Body::empty()).unwrap();
         router(db.clone()).oneshot(request).await.unwrap()
+    }
+
+    async fn all_links(db: &SqlitePool) -> Vec<Link> {
+        let response = visit(db, "/links").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 10_000).await.unwrap();
+        Json::from_bytes(&body).unwrap().0
+    }
+
+    fn link(code: &str, url: &str, clicks: i64) -> Link {
+        Link {
+            code: code.into(),
+            url: url.into(),
+            clicks,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_list_is_newest_first_and_counts_clicks() {
+        let file = TempDb::new("list");
+        let db = file.open().await;
+        assert!(all_links(&db).await.is_empty());
+
+        for n in ["1", "2"] {
+            let url = Url::parse(&format!("https://example.com/{n}")).unwrap();
+            save(&db, &url, || format!("ma{n}")).await.unwrap();
+        }
+        for path in ["/ma1", "/ma1", "/khongco"] {
+            visit(&db, path).await;
+        }
+        assert_eq!(
+            all_links(&db).await,
+            [
+                link("ma2", "https://example.com/2", 0),
+                link("ma1", "https://example.com/1", 2),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn files_from_the_old_version_keep_their_links() {
+        let file = TempDb::new("old");
+        let options = SqliteConnectOptions::new()
+            .filename(&file.0)
+            .create_if_missing(true);
+        let old = SqlitePool::connect_with(options).await.unwrap();
+        for statement in [
+            "CREATE TABLE links (
+                code TEXT PRIMARY KEY,
+                url TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )",
+            "INSERT INTO links (code, url) VALUES ('cu', 'https://example.com/cu')",
+        ] {
+            sqlx::query(statement).execute(&old).await.unwrap();
+        }
+        old.close().await;
+
+        let db = file.open().await;
+        visit(&db, "/cu").await;
+        db.close().await;
+        // Mở lại lần nữa: không nâng cấp hai lần, không mất số đếm.
+        let expected = [link("cu", "https://example.com/cu", 1)];
+        assert_eq!(all_links(&file.open().await).await, expected);
     }
 
     #[tokio::test]

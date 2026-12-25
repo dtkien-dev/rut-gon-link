@@ -1,0 +1,15 @@
+[package]
+name = "rut-gon-link"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+axum = "0.8.9"
+rand = "0.10.5"
+serde = { version = "1.0.230", features = ["derive"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite"] }
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "net"] }
+url = "2.5.9"
+
+[dev-dependencies]
+tower = { version = "0.5.3", features = ["util"] }

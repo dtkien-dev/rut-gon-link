@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rút gọn link</title>
+<style>
+  :root { color-scheme: light dark; font: 1.125rem/1.5 system-ui, sans-serif; }
+  body { max-width: 36rem; margin: 15vh auto 0; padding: 0 1rem; }
+  form { display: flex; flex-wrap: wrap; gap: .5rem; }
+  label { flex-basis: 100%; }
+  input { flex: 1 1 16rem; min-width: 0; }
+  input, button { font: inherit; padding: .5rem .75rem; }
+  output { display: block; margin-top: 1.5rem; overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<h1>Rút gọn link</h1>
+<form>
+  <label for="url">Dán link dài vào đây</label>
+  <input id="url" type="url" required autofocus placeholder="https://...">
+  <button>Rút gọn</button>
+</form>
+<output for="url"></output>
+<script>
+  const form = document.querySelector("form");
+  const output = document.querySelector("output");
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    output.textContent = "Đang rút gọn...";
+    try {
+      const response = await fetch("/links", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: form.url.value }),
+      });
+      if (!response.ok) {
+        output.textContent = await response.text();
+        return;
+      }
+      const link = document.createElement("a");
+      link.href = "/" + (await response.json()).code;
+      link.textContent = link.href;
+      output.replaceChildren("Link ngắn: ", link);
+    } catch {
+      output.textContent = "Không kết nối được máy chủ. Kiểm tra xem nó còn chạy không.";
+    }
+  });
+</script>
+</body>
+</html>

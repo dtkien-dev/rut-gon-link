@@ -3,7 +3,7 @@ use std::path::Path as FilePath;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{Html, Redirect};
-use axum::routing::get;
+use axum::routing::{delete, get};
 use axum::{Json, Router};
 use rand::distr::{Alphanumeric, SampleString};
 use serde::{Deserialize, Serialize};
@@ -12,12 +12,15 @@ use sqlx::sqlite::SqliteConnectOptions;
 use url::Url;
 
 const MAX_URL_LENGTH: usize = 2048;
+const MAX_CODE_LENGTH: usize = 50;
 
 type Failure = (StatusCode, &'static str);
 
 #[derive(Deserialize)]
 struct NewLink {
     url: String,
+    /// Tên tự đặt. Không có thì dùng mã ngẫu nhiên.
+    code: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -65,6 +68,7 @@ pub fn router(db: SqlitePool) -> Router {
     Router::new()
         .route("/", get(Html(include_str!("index.html"))))
         .route("/links", get(list).post(create))
+        .route("/links/{code}", delete(remove))
         .route("/{code}", get(follow))
         .with_state(db)
 }
@@ -77,7 +81,24 @@ async fn create(
         StatusCode::BAD_REQUEST,
         "Link phải bắt đầu bằng http:// hoặc https:// và không quá 2048 ký tự",
     ))?;
-    let code = save(&db, &url, random_code).await.map_err(database_error)?;
+    let code = match link.code {
+        Some(code) => {
+            if !valid_code(&code) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Tên link chỉ gồm chữ không dấu, số, dấu - và _, tối đa 50 ký tự, và không được là \"links\"",
+                ));
+            }
+            if !insert(&db, &code, &url).await.map_err(database_error)? {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "Tên này đã có link khác dùng, hãy chọn tên khác",
+                ));
+            }
+            code
+        }
+        None => save(&db, &url, random_code).await.map_err(database_error)?,
+    };
     Ok((StatusCode::CREATED, Json(Created { code })))
 }
 
@@ -94,6 +115,21 @@ async fn list(State(db): State<SqlitePool>) -> Result<Json<Vec<Link>>, Failure> 
         .map(|(code, url, clicks)| Link { code, url, clicks })
         .collect();
     Ok(Json(links))
+}
+
+async fn remove(
+    State(db): State<SqlitePool>,
+    Path(code): Path<String>,
+) -> Result<StatusCode, Failure> {
+    let removed = sqlx::query("DELETE FROM links WHERE code = ?")
+        .bind(code)
+        .execute(&db)
+        .await
+        .map_err(database_error)?;
+    if removed.rows_affected() == 0 {
+        return Err((StatusCode::NOT_FOUND, "Không có link này"));
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn follow(
@@ -117,6 +153,15 @@ fn parse(text: &str) -> Option<Url> {
     allowed.then_some(url)
 }
 
+/// `links` là đường dẫn của API nên link mang tên đó sẽ không mở được.
+fn valid_code(code: &str) -> bool {
+    (1..=MAX_CODE_LENGTH).contains(&code.len())
+        && code != "links"
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 fn random_code() -> String {
     Alphanumeric.sample_string(&mut rand::rng(), 7)
 }
@@ -129,17 +174,21 @@ async fn save(
 ) -> Result<String, sqlx::Error> {
     loop {
         let code = new_code();
-        let saved = sqlx::query(
-            "INSERT INTO links (code, url) VALUES (?, ?) ON CONFLICT (code) DO NOTHING",
-        )
-        .bind(&code)
-        .bind(url.as_str())
-        .execute(db)
-        .await?;
-        if saved.rows_affected() == 1 {
+        if insert(db, &code, url).await? {
             return Ok(code);
         }
     }
+}
+
+/// Trả về `false` nếu mã đã có link khác dùng. Link cũ giữ nguyên.
+async fn insert(db: &SqlitePool, code: &str, url: &Url) -> Result<bool, sqlx::Error> {
+    let saved =
+        sqlx::query("INSERT INTO links (code, url) VALUES (?, ?) ON CONFLICT (code) DO NOTHING")
+            .bind(code)
+            .bind(url.as_str())
+            .execute(db)
+            .await?;
+    Ok(saved.rows_affected() == 1)
 }
 
 fn database_error(error: sqlx::Error) -> Failure {
@@ -178,12 +227,28 @@ mod tests {
         }
     }
 
-    async fn shorten(db: &SqlitePool, url: &str) -> Response<Body> {
+    async fn post(db: &SqlitePool, body: String) -> Response<Body> {
         let request = Request::post("/links")
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(format!("{{\"url\": {url:?}}}")))
+            .body(Body::from(body))
             .unwrap();
         router(db.clone()).oneshot(request).await.unwrap()
+    }
+
+    async fn shorten(db: &SqlitePool, url: &str) -> Response<Body> {
+        post(db, format!("{{\"url\": {url:?}}}")).await
+    }
+
+    async fn shorten_as(db: &SqlitePool, url: &str, code: &str) -> StatusCode {
+        let body = format!("{{\"url\": {url:?}, \"code\": {code:?}}}");
+        post(db, body).await.status()
+    }
+
+    async fn delete_link(db: &SqlitePool, code: &str) -> StatusCode {
+        let request = Request::delete(format!("/links/{code}"))
+            .body(Body::empty())
+            .unwrap();
+        router(db.clone()).oneshot(request).await.unwrap().status()
     }
 
     async fn visit(db: &SqlitePool, path: &str) -> Response<Body> {
@@ -295,6 +360,48 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn custom_names_work_and_never_replace_another_link() {
+        let file = TempDb::new("custom");
+        let db = file.open().await;
+        let first = "https://example.com/1";
+        let longest = "a".repeat(MAX_CODE_LENGTH);
+        for code in ["Tai-lieu_2026", &longest] {
+            let status = shorten_as(&db, first, code).await;
+            assert_eq!(status, StatusCode::CREATED, "{code:?}");
+        }
+        let status = shorten_as(&db, "https://example.com/2", "Tai-lieu_2026").await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let response = visit(&db, "/Tai-lieu_2026").await;
+        assert_eq!(response.headers()[header::LOCATION], first);
+
+        let too_long = "a".repeat(MAX_CODE_LENGTH + 1);
+        for code in ["", "links", "a/b", "có dấu", "a b", "a?b", "..", &too_long] {
+            let status = shorten_as(&db, first, code).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{code:?}");
+        }
+        assert_eq!(all_links(&db).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn deleting_removes_only_that_link_and_frees_its_name() {
+        let file = TempDb::new("delete");
+        let db = file.open().await;
+        for code in ["giu", "xoa"] {
+            shorten_as(&db, "https://example.com/cu", code).await;
+        }
+        assert_eq!(delete_link(&db, "xoa").await, StatusCode::NO_CONTENT);
+        assert_eq!(visit(&db, "/xoa").await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(delete_link(&db, "xoa").await, StatusCode::NOT_FOUND);
+        assert_eq!(
+            all_links(&db).await,
+            [link("giu", "https://example.com/cu", 0)]
+        );
+
+        let status = shorten_as(&db, "https://example.com/moi", "xoa").await;
+        assert_eq!(status, StatusCode::CREATED);
     }
 
     #[tokio::test]

@@ -14,13 +14,18 @@
   output { display: block; min-height: 1.5em; margin-top: 1rem; overflow-wrap: anywhere; }
   h2 { margin-top: 2rem; font-size: 1.25rem; }
   ul { list-style: none; margin: 0; padding: 0; }
-  li { display: grid; grid-template-columns: 1fr auto; gap: 0 1rem; align-items: center;
+  li { display: grid; grid-template-columns: 1fr auto auto; gap: 0 1rem; align-items: center;
        padding: .75rem 0; border-top: 1px solid color-mix(in srgb, currentColor 25%, transparent); }
   li > * { min-width: 0; }
-  li a { overflow-wrap: anywhere; }
-  li button { grid-row: span 2; font-size: 1rem; min-width: 6.5rem; }
-  .original { grid-column: 1; font-size: .9rem; opacity: .75;
+  li a { grid-area: 1 / 1; overflow-wrap: anywhere; }
+  li button { grid-row: 1 / span 2; font-size: 1rem; }
+  .original { grid-area: 2 / 1; font-size: .9rem; opacity: .75;
               overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  @media (max-width: 30rem) {
+    li { grid-template-columns: auto 1fr; row-gap: .5rem; }
+    li a, li .original { grid-column: 1 / -1; }
+    li button { grid-row: 3; justify-self: start; }
+  }
 </style>
 </head>
 <body>
@@ -28,9 +33,12 @@
 <form>
   <label for="url">Dán link dài vào đây</label>
   <input id="url" type="url" required autofocus placeholder="https://...">
+  <label for="code">Tên tự đặt, bỏ trống thì dùng mã ngẫu nhiên</label>
+  <input id="code" pattern="[A-Za-z0-9_\-]+" maxlength="50" autocomplete="off" autocapitalize="none" spellcheck="false"
+         placeholder="tai-lieu" title="Chỉ gồm chữ không dấu, số, dấu - và _">
   <button>Rút gọn</button>
 </form>
-<output for="url"></output>
+<output for="url code"></output>
 <h2>Link đã tạo</h2>
 <p id="empty" hidden>Chưa có link nào.</p>
 <ul></ul>
@@ -59,13 +67,27 @@
       }
     });
 
+    const remove = document.createElement("button");
+    remove.textContent = "Xóa";
+    remove.setAttribute("aria-label", "Xóa " + link.href);
+    remove.addEventListener("click", async () => {
+      if (!confirm(`Xóa ${link.href}?\nLink này sẽ không mở được nữa và mất số lượt bấm.`)) return;
+      try {
+        const response = await fetch("/links/" + code, { method: "DELETE" });
+        output.textContent = response.ok ? "Đã xóa " + link.href : await response.text();
+        await refresh();
+      } catch {
+        output.textContent = offline;
+      }
+    });
+
     const original = document.createElement("span");
     original.className = "original";
     original.title = url;
     original.textContent = `${clicks} lượt bấm · ${url}`;
 
     const item = document.createElement("li");
-    item.append(link, copy, original);
+    item.append(link, copy, remove, original);
     return item;
   }
 
@@ -84,7 +106,7 @@
       const response = await fetch("/links", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: form.url.value }),
+        body: JSON.stringify({ url: form.url.value, code: form.code.value || null }),
       });
       if (!response.ok) {
         output.textContent = await response.text();
